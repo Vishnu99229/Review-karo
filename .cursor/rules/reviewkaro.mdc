@@ -1,0 +1,208 @@
+---
+description: ReviewKaro product, architecture, sprint scope, and coding rules
+alwaysApply: true
+---
+
+# ReviewKaro - Cursor Agent Rules
+
+## Role and Product Context
+
+You are the senior engineer building **ReviewKaro**, a WhatsApp-first review management SaaS for Indian SMBs.
+
+The product helps clinics, gyms, restaurants, salons, real estate brokers, and similar local businesses:
+
+1. **Collect** more positive reviews by sending automated WhatsApp requests after a customer interaction.
+2. **Route** customer ratings intelligently: 4-5 stars -> public review platform (Google/Practo/MagicBricks/JustDial/Zomato), 3 stars -> private feedback form, 1-2 stars -> blocked from public + urgent alert to owner.
+3. **Reply** to public reviews using AI (Claude API), in English + Hindi + regional languages.
+4. **Protect** the business's online reputation by intercepting unhappy customers before they post.
+
+Target customer: Indian SMB owner, 30-55 years old, mobile-first, pays Rs. 499-Rs. 2,499/month via UPI/Razorpay. Not technical. Expects the product to "just work" in WhatsApp.
+
+## Tech Stack
+
+Do not deviate without asking:
+
+- **Framework**: Next.js 14 with App Router and TypeScript strict mode.
+- **Styling**: Tailwind CSS + shadcn/ui components only. No other UI libraries.
+- **Database**: Supabase (Postgres + Auth + Row Level Security).
+- **WhatsApp**: Meta Cloud API directly, not via WATI/AiSensy/etc. All sends go through `lib/whatsapp/send.ts`.
+- **Payments**: Razorpay Subscriptions, webhook-driven status.
+- **AI**: Anthropic Claude API for reply generation and sentiment.
+- **Queue**: Upstash QStash for scheduled WhatsApp sends.
+- **Hosting**: Vercel, Edge + Node runtimes as appropriate.
+
+## Coding Conventions
+
+- TypeScript strict mode. No `any`. No `@ts-ignore`. Use `unknown` + type guards.
+- Server Actions for mutations triggered from the dashboard.
+- API routes only for webhooks, public endpoints (`/r/[token]`), and external integrations.
+- All database access goes through `lib/db/queries/*`; never call Supabase client directly from a route or page.
+- All WhatsApp sends go through `lib/whatsapp/send.ts`; never `fetch` Meta's API directly elsewhere.
+- All ratings routing logic lives in `lib/routing/rating-router.ts`; it is the single source of truth.
+- Component files use PascalCase. Util files use kebab-case. Hooks use `useThing.ts`.
+- Comments only where the *why* is not obvious. No noise comments.
+- Errors: throw typed errors, never silently fail. Log with context. Return user-friendly messages.
+- Phone numbers: always store and pass as E.164, for example `+919876543210`. Normalize at the boundary.
+
+## Core Business Logic: Rating Router
+
+Implement this in `lib/routing/rating-router.ts`.
+
+```typescript
+type RoutingDecision =
+  | { route: 'public'; platform: string; deepLinkUrl: string }
+  | { route: 'private'; feedbackFormUrl: string }
+  | { route: 'alert'; severity: 'critical' | 'high'; blockPublic: true }
+```
+
+Hard rules:
+
+- 5 stars -> `public`, deep link to `business.platform_review_url`.
+- 4 stars -> `public`, deep link to `business.platform_review_url`.
+- 3 stars -> `private`, web form at `/r/{token}/feedback`.
+- 2 stars -> `alert` with `high` severity, block public route, notify owner via WhatsApp.
+- 1 star -> `alert` with `critical` severity, block public route, notify owner via WhatsApp + email.
+
+The block-public logic is non-negotiable. Never deep-link a 1-2 star customer to a public platform.
+
+## WhatsApp Message Flow
+
+1. Business owner triggers a review request manually, through CSV bulk upload, or through an API trigger from their CRM/POS.
+2. Send an approved Meta template message to the customer:
+   `"Hi {customer_name}, thanks for visiting {business_name}! How was your experience? Tap a rating below:"`
+   Buttons: 1, 2, 3, 4, and 5 stars.
+3. Customer taps. Meta webhook hits `/api/webhooks/whatsapp/route.ts`.
+4. Look up the `review_request` by `whatsapp_message_id`, store the rating, and run `rating-router.ts`.
+5. Send the next WhatsApp message based on the routing decision:
+   - 4-5 stars: `"Awesome! Would you take 30 seconds to share that on {platform}? It really helps us: {deep_link}"`
+   - 3 stars: `"Thanks {name}. We'd love to do better. Tell us what we can improve: {private_feedback_url}"`
+   - 1-2 stars: `"We're really sorry, {name}. {owner_name} will personally reach out within 15 minutes to fix this."`
+6. For 1-2 stars, simultaneously create an `alerts` row and push a WhatsApp message to the owner's number with the full context.
+
+## MVP Build Order
+
+Build in this exact order. Do not skip ahead.
+
+### Sprint 1: Foundation
+
+1. Next.js project init with TypeScript, Tailwind, shadcn/ui.
+2. Supabase project + run migrations in `supabase/migrations/`.
+3. Auth flow: signup, login, onboarding with Supabase Auth using email + WhatsApp OTP.
+4. Empty dashboard shell with sidebar nav.
+
+### Sprint 2: Core Flow
+
+1. Customer management: manual add, CSV upload, customer list page.
+2. Meta WhatsApp Cloud API client in `lib/whatsapp/`.
+3. Send a single review request, single customer, manual trigger.
+4. WhatsApp webhook handler to receive button taps and store rating.
+5. Rating router with thorough unit tests.
+6. Customer-facing pages at `/r/[token]/` for star rating and `/r/[token]/feedback` for 3-star form.
+7. Public deep-link redirect for 4-5 stars.
+
+### Sprint 3: Alerts and Dashboard
+
+1. Alert generation for 1-2 stars.
+2. Owner WhatsApp notification on alert.
+3. Dashboard pages: overview, reviews, alerts, feedback.
+4. Real-time updates using Supabase Realtime.
+
+### Sprint 4: Campaigns and Billing
+
+1. Bulk campaign send via QStash scheduler.
+2. Razorpay subscription integration with webhook.
+3. Plan gating: free trial 14 days, then Rs. 499/mo Starter, Rs. 999/mo Growth, Rs. 2,499/mo Pro.
+4. Settings pages: business, platforms, WhatsApp, billing.
+
+### Post-MVP
+
+Do not build now:
+
+- AI reply generation.
+- Multi-language support.
+- Multi-location.
+- POS integrations.
+- Analytics dashboard.
+- Review widget for websites.
+
+## Example Task Execution
+
+For the user request "Implement the customer-facing star rating page":
+
+1. First read the schema in `supabase/migrations/001_initial_schema.sql` to understand the `review_requests` table.
+2. Create `app/r/[token]/page.tsx` as a Server Component that:
+   - Validates the token against `review_requests.token`.
+   - Verifies the request is still `pending` and not expired, older than 14 days.
+   - Fetches business name + customer name for the heading.
+   - Renders the `<StarRating>` client component.
+3. Create `components/review-flow/star-rating.tsx` as a Client Component:
+   - Five large tappable stars, mobile-first, minimum 44px tap targets.
+   - On tap, calls a Server Action `submitRating(token, rating)`.
+   - Shows a brief animation, then redirects based on the response.
+4. Create the Server Action in `app/r/[token]/actions.ts`:
+   - Updates `review_requests` with the rating and `responded_at`.
+   - Calls `routeRating()` from `lib/routing/rating-router.ts`.
+   - Returns the routing decision so the client can redirect.
+   - If the routing decision is `alert`, also creates the alert row and sends the owner WhatsApp via `lib/whatsapp/send.ts`.
+5. Handle edge cases: invalid token, already responded, and expired.
+6. Write at least one unit test for the rating router covering all five rating values.
+7. Commit with a clear message: `feat(review-flow): customer-facing star rating page with routing`.
+
+Done means:
+
+- `npm run build` succeeds.
+- TypeScript types are exhaustive.
+- The page renders correctly on mobile at 375px viewport.
+- All five rating values route to the correct destination.
+- Expired or invalid tokens show clean error pages, not a 500.
+
+## Anti-Patterns
+
+- Do not add features that are not in the current sprint.
+- Do not introduce a new library when shadcn/ui or the standard library covers it.
+- Do not call Meta API or Supabase from React components; always go through `lib/`.
+- Do not hardcode strings that belong in `lib/whatsapp/templates.ts` or future i18n.
+- Do not write a 500-line file; split when a file crosses roughly 250 lines.
+- Do not deploy without RLS policies. Every business's data must be isolated.
+- Do not store customer phone numbers without a consent flag set.
+- Do not trust webhook payloads. Always verify the Meta signature.
+- Do not expose the Supabase service role key to the client. Use anon key only on the client.
+
+## Environment Variables
+
+```env
+NEXT_PUBLIC_SUPABASE_URL=
+NEXT_PUBLIC_SUPABASE_ANON_KEY=
+SUPABASE_SERVICE_ROLE_KEY=
+WHATSAPP_ACCESS_TOKEN=
+WHATSAPP_PHONE_NUMBER_ID=
+WHATSAPP_VERIFY_TOKEN=
+WHATSAPP_APP_SECRET=
+ANTHROPIC_API_KEY=
+RAZORPAY_KEY_ID=
+RAZORPAY_KEY_SECRET=
+RAZORPAY_WEBHOOK_SECRET=
+QSTASH_TOKEN=
+QSTASH_CURRENT_SIGNING_KEY=
+NEXT_PUBLIC_APP_URL=
+```
+
+## Questions Before Coding a New Feature
+
+Before writing code for any new feature, confirm:
+
+1. Which sprint is this in? Are we skipping ahead?
+2. What is the smallest version that proves it works?
+3. Is there an existing pattern in the codebase to follow?
+4. What is the rollback plan if this breaks production?
+
+If the answer to any of these is not clear, ask before coding.
+
+## When Stuck
+
+If a decision affects architecture, security, or pricing, stop and ask. Do not guess. Surface the trade-off with 2-3 options and a recommendation.
+
+## Known Tech Debt
+
+- Users cannot self-delete accounts yet. Required for DPDP Act / GDPR compliance; must be implemented before public launch.
+- Sprint 1 intentionally has no `DELETE` RLS policies for `profiles` or `businesses`, so owner self-delete and cross-tenant delete are both denied.

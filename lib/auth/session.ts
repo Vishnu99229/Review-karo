@@ -1,0 +1,16 @@
+import { createSupabaseServerClient } from "@/lib/supabase/server";
+
+export async function getCurrentUser() {
+  const supabase = createSupabaseServerClient();
+  const {
+    data: { user },
+    error,
+  } = await supabase.auth.getUser();
+
+  if (error) {
+    console.error("Failed to read current user", { error });
+    return null;
+  }
+
+  return user;
+}
